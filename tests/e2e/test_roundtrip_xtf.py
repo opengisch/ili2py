@@ -72,6 +72,7 @@ class TestRoundtripXtf:
             "models/Stromversorgung_Netzgebiete_V1_2/stromversorgungssicherheit_netzgebiete_LV95_V1_2.imd",
             "handwritten/Views_V1/Views23_V1.imd",
             "handwritten/Views_V1/Views24_V1.imd",
+            "handwritten/StructureLine_V1/StructureLine24_V1.imd",
             "models/Waldabstandslinien_V1_2/Waldabstandslinien_V1_2.imd",
             "models/Waldreservate_V1_1/Waldreservate_V1_1.imd",
             "models/Waldreservate_V2_0/Waldreservate_V2_0.imd",
