@@ -2,15 +2,12 @@ import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from random import randint
 
 from jinja2 import Environment, FileSystemLoader
 
 from ili2py.mappers.helpers import Index
-from ili2py.writers.diagram.interlis.uml import Diagram, TopicGroup
+from ili2py.writers.diagram.interlis.uml import Diagram
 from ili2py.writers.helpers import create_file
-
-ns_map = {"ili": "http://www.interlis.ch/INTERLIS2.3"}
 
 
 @dataclass
@@ -100,9 +97,6 @@ def uml_diagram(
     output = env.get_template(f"{flavour}.jinja2").render(
         diagram=diagram,
         index=index,
-        len=len,
-        randint=randint,
-        render_multiplicity=TopicGroup.render_multiplicity,
         translate=lambda tid: index.translated_path(tid, diagram.translation_language),
         model_names=inner_model_names,
         direction=selected_direction,

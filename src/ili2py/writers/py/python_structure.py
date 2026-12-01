@@ -19,7 +19,6 @@ from ili2py.interfaces.interlis.interlis_24.ilismeta.ilismeta16_2022_10_10 impor
     DataUnit,
     EnumAssignmentType,
     EnumMappingType,
-    EnumNode,
     EnumTreeValueType,
     EnumType,
     ExistenceConstraintType,
@@ -145,7 +144,9 @@ class Base(ABC):
         Returns:
             The flattened version of the given documentation.
         """
-        return [mandatory(mandatory(item.doc_text).text) for item in documentation]
+        return [
+            mandatory(doc_text.text) for item in documentation for doc_text in item.doc_text
+        ]
 
     @staticmethod
     def get_element_of_type_from_list(
@@ -225,10 +226,15 @@ class Attribute(Base):
     geometric_is_point_like: bool = field(default=False)
     geometric_is_line_like: bool = field(default=False)
     geometric_is_polygon_like: bool = field(default=False)
+    geometric_arcs: bool = field(default=False)
     type_related_imports: list[RelatedImport] = field(default_factory=list)
     namespace_package: str | None = field(default=None)
     kind: str | None = field(default=None)
     is_oid_type: bool = field(default=False)
+    # The tid of the type in the IMD (e.g. 'INTERLIS.HALIGNMENT'), which `types` names the
+    # Python way instead: a type of another package loses its dots ('INTERLISHALIGNMENT').
+    # None for a role, which has no type.
+    type_identifier: str | None = field(default=None)
 
     def default_tag(self) -> str:
         """
@@ -543,6 +549,7 @@ class Attribute(Base):
                         namespace_package=model_name,
                         kind=referenced_type.name,
                         translations={},
+                        type_identifier=multi_value_base_type.tid,
                     )
                 ],
                 abstract=False,
@@ -645,12 +652,15 @@ class Attribute(Base):
             geometric_is_point_like=tid in index.geometric_attributes_point_like,
             geometric_is_line_like=tid in index.geometric_attributes_line_like,
             geometric_is_polygon_like=tid in index.geometric_attributes_polygon_like,
+            geometric_arcs="INTERLIS.ARCS"
+            in index.geometric_attributes_line_form.get(tid, []),
             type_related_imports=type_related_imports,
             namespace_package=Attribute.get_last_super_model_name_from_attribute(
                 imd_attr_or_param, index
             ),
             is_oid_type=index.is_oid_type(mandatory(referenced_type.tid)),
             translations=index.model_translations.get(tid, {}),
+            type_identifier=mandatory(referenced_type.tid),
         )
 
     @staticmethod
@@ -672,6 +682,18 @@ class Attribute(Base):
         if isinstance(package, SubModel):
             package = index.index[mandatory_ref(package.element_in_package)]
         return package.name
+
+    @staticmethod
+    def get_package_ref_from_type(type_definition: TypeType, index: Index) -> str:
+        """
+        The tid of the package a type is defined in: for a local type of an attribute, which
+        has no ElementInPackage, the package of the class of the attribute.
+        """
+        if type_definition.element_in_package:
+            return mandatory_ref(type_definition.element_in_package)
+        attribute = index.index[mandatory_ref(type_definition.ltparent)]
+        parent = Attribute.get_referenced_class(attribute, index)
+        return mandatory_ref(parent.element_in_package)
 
     @staticmethod
     def get_last_super_model_name_from_attribute(attribute: AttrOrParam, index: Index) -> str:
@@ -768,6 +790,10 @@ class Class(Base):
     """Represents imd Class"""
 
     oid: Attribute | None = field(default=None)
+    # extends a class with OID, the TID field comes from there (`Index.inherits_oid`)
+    inherits_oid: bool = field(default=False)
+    # an association embedded in the classes it links, its class is the one of the role element
+    embedded: bool = field(default=False)
     super_class: str | None = field(default=None)
     attributes: list[Attribute] = field(default_factory=list)
     abstract: bool = field(default=False)
@@ -782,6 +808,75 @@ class Class(Base):
     geom_line_like_attributes: list[Attribute] = field(default_factory=list)
     geom_polygon_like_attributes: list[Attribute] = field(default_factory=list)
 
+    @staticmethod
+    def oid_attribute(
+        imd_class: ImdClass, index: Index
+    ) -> tuple[Attribute | None, list[RelatedImport]]:
+        """
+        The TID field of a class or association with an OID definition, typed with the OID
+        domain. Classes and associations share it, an association has a TID only if it
+        defines an OID (refman 2.3, 3.3.9).
+
+        Args:
+            imd_class: The class or association.
+            index: The index of the IMD.
+
+        Returns:
+            The attribute, None without OID definition, and the imports its type needs.
+        """
+        if not imd_class.oid:
+            return None, []
+        tid = mandatory(imd_class.tid)
+        package_ref = mandatory_ref(imd_class.element_in_package)
+        related_class_imports: list[RelatedImport] = []
+        oid_type_object = index.index[imd_class.oid.ref]
+        if oid_type_object.element_in_package.ref == package_ref:
+            oid_type_name = oid_type_object.name
+        else:
+            oid_type_object_package = index.index[oid_type_object.element_in_package.ref]
+            if isinstance(oid_type_object_package, SubModel):
+                oid_type_object_model = index.index[
+                    mandatory_ref(oid_type_object_package.element_in_package)
+                ]
+                oid_type_name = (
+                    f"{oid_type_object_model.name}_{oid_type_object_package.name}_"
+                    f"{oid_type_object.name}"
+                )
+                related_class_imports.append(
+                    (
+                        f"{oid_type_object_model.name}.{oid_type_object_package.name}",
+                        oid_type_object.name,
+                        oid_type_name,
+                    )
+                )
+            else:
+                oid_type_name = f"{oid_type_object_package.name}_{oid_type_object.name}"
+                related_class_imports.append(
+                    (
+                        f"{oid_type_object_package.name}",
+                        oid_type_object.name,
+                        oid_type_name,
+                    )
+                )
+        oid_attribute = Attribute(
+            "tid",
+            tag="TID",
+            identifier=f"ili2py.{tid}.tid",
+            doc=[
+                "This attribute is generated by ili2py based on the OID definition in "
+                "the underlying model."
+            ],
+            meta_attributes=[],
+            types=[oid_type_name],
+            type_restrictions=Attribute.construct_type_restrictions(oid_type_object),
+            enumeration=None,
+            line_type=None,
+            type_related_type_class=None,
+            translations={},
+            type_identifier=oid_type_object.tid,
+        )
+        return oid_attribute, related_class_imports
+
     @property
     def geom_attributes(self):
         return (
@@ -791,58 +886,123 @@ class Class(Base):
         )
 
     @classmethod
-    def from_imd(cls, imd_class: ImdClass, imd_model_data: ModelData, index: Index):
-        tid = mandatory(imd_class.tid)
-        package_ref = mandatory_ref(imd_class.element_in_package)
-        attributes = []
-        related_class_imports: list[RelatedImport] = []
-        oid_attribute = None
-        if imd_class.oid:
-            oid_type_object = index.index[imd_class.oid.ref]
-            if oid_type_object.element_in_package.ref == package_ref:
-                oid_type_name = oid_type_object.name
-            else:
-                oid_type_object_package = index.index[oid_type_object.element_in_package.ref]
-                if isinstance(oid_type_object_package, SubModel):
-                    oid_type_object_model = index.index[
-                        mandatory_ref(oid_type_object_package.element_in_package)
-                    ]
-                    oid_type_name = (
-                        f"{oid_type_object_model.name}_{oid_type_object_package.name}_"
-                        f"{oid_type_object.name}"
-                    )
-                    related_class_imports.append(
-                        (
-                            f"{oid_type_object_model.name}.{oid_type_object_package.name}",
-                            oid_type_object.name,
-                            oid_type_name,
-                        )
-                    )
-                else:
-                    oid_type_name = f"{oid_type_object_package.name}_{oid_type_object.name}"
-                    related_class_imports.append(
-                        (
-                            f"{oid_type_object_package.name}",
-                            oid_type_object.name,
-                            oid_type_name,
-                        )
-                    )
-            oid_attribute = Attribute(
-                "tid",
-                tag="TID",
-                identifier=f"ili2py.{tid}.tid",
-                doc=[
-                    "This attribute is generated by ili2py based on the OID definition in "
-                    "the underlying model."
-                ],
-                meta_attributes=[],
-                types=[oid_type_name],
-                type_restrictions=Attribute.construct_type_restrictions(oid_type_object),
+    def from_imd_association(
+        cls, association_object: ImdClass, imd_model_data: ModelData, index: Index
+    ) -> tuple["Class | None", list[RelatedImport]]:
+        """
+        An association as class. Transferred as own class (`Index.is_association_class`) it
+        holds its roles and attributes in the order ili2c transfers them and its TID if it
+        defines an OID. Embedded in the classes it links, only its attributes are left, the
+        class stands for the element of the role then (`embedded`).
+
+        Args:
+            association_object: The association.
+            imd_model_data: The model data of the IMD.
+            index: The index of the IMD.
+
+        Returns:
+            The class, None if the association transfers nothing of its own, and the imports
+            the module needs for it.
+        """
+        association_oid = mandatory(association_object.tid)
+        association_construct = index.association_bucket.get(association_oid)
+        own_class = bool(association_construct) and index.is_association_class(association_oid)
+        module_imports: list[RelatedImport] = []
+        attributes = [
+            Attribute.from_imd(index.index[attribute_oid], imd_model_data, index)
+            for attribute_oid in index.class_association_attribute.get(association_oid, [])
+        ]
+        for attribute in attributes:
+            module_imports += attribute.type_related_imports
+        if own_class and association_construct:
+            positions = index.transfer_order(association_oid)
+            attributes = sorted(
+                cls.association_roles(association_object, association_construct, index)
+                + attributes,
+                key=lambda attribute: positions.get(attribute.identifier, len(positions)),
+            )
+        super_reference = None
+        type_reference_imports: list[RelatedImport] = []
+        if association_object.super:
+            super_reference, type_reference_import = cls.decide_type_reference(
+                mandatory_ref(association_object.super), association_oid, index
+            )
+            if type_reference_import:
+                type_reference_imports = [type_reference_import]
+                module_imports.append(type_reference_import)
+        oid_attribute, oid_imports = cls.oid_attribute(association_object, index)
+        module_imports += oid_imports
+        if not (super_reference or attributes):
+            return None, module_imports
+        association = cls(
+            name=mandatory(association_object.name),
+            identifier=association_oid,
+            oid=oid_attribute if own_class else None,
+            inherits_oid=index.inherits_oid(association_oid),
+            embedded=not own_class,
+            doc=cls.doc_string(association_object.documentation),
+            meta_attributes=cls.assemble_meta_attributes(index, association_oid),
+            super_class=super_reference,
+            attributes=attributes,
+            abstract=mandatory(association_object.abstract),
+            related_class_imports=type_reference_imports,
+            enumerations=[],
+            kind="Association",
+            translations=index.model_translations.get(association_oid, {}),
+        )
+        return association, module_imports
+
+    @classmethod
+    def association_roles(
+        cls, association_object: ImdClass, association_construct: list, index: Index
+    ) -> list[Attribute]:
+        """
+        The roles of an association transferred as own class, each one a reference. A role
+        linking several classes (OR) is one attribute with all of them as targets.
+
+        Args:
+            association_object: The association.
+            association_construct: The roles (`Index.association_bucket`).
+            index: The index of the IMD.
+
+        Returns:
+            The roles as attributes.
+        """
+        roles: dict[str, Attribute] = {}
+        package_name = Attribute.get_model_name_from_type(association_object, index)
+        for role_oid, referenced_class_oid, *_ in association_construct:
+            role_object: ImdRole = index.index[role_oid]
+            role_name = mandatory(role_object.name)
+            if role_name in roles:
+                logging.debug(
+                    "We skip association attribute. Attribute with same name was added "
+                    "already (this is likely due to an OR role combination in "
+                    f"{association_object.tid}) => {role_object}"
+                )
+                roles[role_name].reference_targets.append(referenced_class_oid)
+                continue
+            roles[role_name] = Attribute(
+                name=role_name,
+                identifier=role_oid,
+                doc=cls.doc_string(role_object.documentation),
+                meta_attributes=cls.assemble_meta_attributes(index, role_oid),
+                types=["Ref"],
+                type_restrictions=Attribute.construct_type_restrictions(role_object),
                 enumeration=None,
                 line_type=None,
-                type_related_type_class=None,
-                translations={},
+                reference_targets=[referenced_class_oid],
+                namespace_package=package_name,
+                translations=index.model_translations.get(role_oid, {}),
             )
+        return list(roles.values())
+
+    @classmethod
+    def from_imd(cls, imd_class: ImdClass, imd_model_data: ModelData, index: Index):
+        tid = mandatory(imd_class.tid)
+        attributes = []
+        related_class_imports: list[RelatedImport] = []
+        oid_attribute, oid_imports = cls.oid_attribute(imd_class, index)
+        related_class_imports += oid_imports
         point_like_attributes = []
         line_like_attributes = []
         polygon_like_attributes = []
@@ -862,12 +1022,15 @@ class Class(Base):
         if tid in index.association_to_class_ref_attributes:
             for role_tid, related_class_tid in index.association_to_class_ref_attributes[tid]:
                 role: ImdRole = index.index[role_tid]
-                related_class: ImdClass = index.index[related_class_tid]
-                type_reference, type_reference_imports = cls.decide_type_reference(
-                    mandatory(related_class.tid), tid, index
-                )
-                if type_reference_imports:
-                    related_class_imports.append(type_reference_imports)
+                role_type = "Ref"
+                association_tid = mandatory_ref(role.association)
+                if index.class_association_attribute.get(association_tid):
+                    # the attributes of the association come along in the role element
+                    role_type, role_type_imports = cls.decide_type_reference(
+                        association_tid, tid, index
+                    )
+                    if role_type_imports:
+                        related_class_imports.append(role_type_imports)
                 meta_attributes = cls.assemble_meta_attributes(index, role_tid)
                 type_restrictions = Attribute.construct_type_restrictions(role)
                 package_name = Attribute.get_model_name_from_type(imd_class, index)
@@ -876,7 +1039,7 @@ class Class(Base):
                         name=mandatory(role.name),
                         identifier=role_tid,
                         doc=cls.doc_string(role.documentation),
-                        types=["Ref"],
+                        types=[role_type],
                         meta_attributes=meta_attributes,
                         type_restrictions=type_restrictions,
                         reference_targets=[related_class_tid],
@@ -913,6 +1076,7 @@ class Class(Base):
             meta_attributes=meta_attributes,
             kind=imd_class.kind,
             oid=oid_attribute,
+            inherits_oid=index.inherits_oid(tid),
             existence_constraints=Class.translate_existence_constraint(
                 index.class_with_existence_constraints.get(tid, []), index
             ),
@@ -939,23 +1103,23 @@ class Class(Base):
     def translate_path_els(path_els_imd: list[PathOrInspFactorTypePathEls]) -> list[PathEl]:
         translated_path_els = []
         for path_el_imd in path_els_imd:
-            path_el = mandatory(path_el_imd.path_el)
-            translated_path_els.append(
-                PathEl(
-                    kind=path_el.kind,
-                    ref=path_el.ref.ref if path_el.ref else None,
-                    num_index=path_el.num_index,
-                    spec_index=path_el.spec_index,
+            for path_el in path_el_imd.path_el:
+                translated_path_els.append(
+                    PathEl(
+                        kind=path_el.kind,
+                        ref=path_el.ref.ref if path_el.ref else None,
+                        num_index=path_el.num_index,
+                        spec_index=path_el.spec_index,
+                    )
                 )
-            )
         return translated_path_els
 
     @staticmethod
     def translate_actual_argument(imd_element: ActualArgumentType) -> ActualArgument:
         object_classes = []
         for object_class in imd_element.object_classes:
-            if object_class.class_ref:
-                object_classes.append(mandatory_ref(object_class.class_ref.ref))
+            for class_ref in object_class.class_ref:
+                object_classes.append(mandatory_ref(class_ref.ref))
         return ActualArgument(
             formal_argument=(
                 imd_element.formal_argument.ref if imd_element.formal_argument else None
@@ -1012,10 +1176,9 @@ class Class(Base):
         return FunctionCall(
             function=imd_element.function.ref if imd_element.function else None,
             arguments=[
-                Class.translate_actual_argument(
-                    mandatory(function_call_argument.actual_argument)
-                )
+                Class.translate_actual_argument(actual_argument)
                 for function_call_argument in imd_element.arguments
+                for actual_argument in function_call_argument.actual_argument
             ],
         )
 
@@ -1040,8 +1203,9 @@ class Class(Base):
             if imd_element.enum_value
             else None,
             cases=[
-                Class.translate_enum_assignment(mandatory(case.enum_assignment))
+                Class.translate_enum_assignment(enum_assignment)
                 for case in imd_element.cases
+                for enum_assignment in case.enum_assignment
             ],
         )
         return translated_element
@@ -1177,11 +1341,8 @@ class Class(Base):
             constraint: UniqueConstraintType = index.index[oid]
             unique_def = []
             for unique_def_imd in constraint.unique_def:
-                unique_def.append(
-                    Class.translate_path_or_insp_factor(
-                        mandatory(unique_def_imd.path_or_insp_factor)
-                    )
-                )
+                for path_or_insp_factor in unique_def_imd.path_or_insp_factor:
+                    unique_def.append(Class.translate_path_or_insp_factor(path_or_insp_factor))
             translated_constraints.append(
                 DictEncoder().encode(
                     UniqueConstraint(
@@ -1371,13 +1532,13 @@ class CoordAttribute(Attribute):
 
 @dataclass
 class CoordType(Base):
-    attributes: list[Attribute] = field(default_factory=list)
+    attributes: list[CoordAttribute] = field(default_factory=list)
     multi: bool = field(default=False)
 
     @classmethod
     def from_imd(cls, imd_coord_type: ImdCoordType, imd_model_data: ModelData, index: Index):
         tid = mandatory(imd_coord_type.tid)
-        attributes: list[Attribute] = []
+        attributes: list[CoordAttribute] = []
         for imd_axis_spec in cls.get_element_of_type_from_list(
             AxisSpec, imd_model_data.choice
         ):
@@ -1398,6 +1559,7 @@ class CoordType(Base):
                         type_restrictions=CoordAttribute.construct_type_restrictions(imd_axis),
                         meta_attributes=meta_attributes,
                         translations=index.model_translations.get(imd_axis.tid, {}),
+                        type_identifier=imd_axis.tid,
                     )
                 )
         meta_attributes = cls.assemble_meta_attributes(index, tid)
@@ -1428,18 +1590,17 @@ class LineType(Base):
         kind = mandatory(imd_line_type.kind)
         attribute_doc = []
         meta_attributes = []
+        type_identifier = None
         if imd_line_type.coord_type:
             coord_type = index.index[imd_line_type.coord_type.ref]
+            type_identifier = coord_type.tid
             attribute_doc = cls.doc_string(coord_type.documentation)
-            if imd_line_type.element_in_package:
-                if imd_line_type.element_in_package.ref == coord_type.element_in_package.ref:
-                    # line_type and coordtype_reference in the same package
-                    type_name = coord_type.name.split(".")[-1]
-                else:
-                    # line_type and coordtype_reference NOT in the same package
-                    type_name = imd_line_type.coord_type.ref
+            # a line type declared inline is in the package of its attribute, there the
+            # coord type is seen by its name if it is of the same package
+            package = Attribute.get_package_ref_from_type(imd_line_type, index)
+            if package == Attribute.get_package_ref_from_type(coord_type, index):
+                type_name = coord_type.name.split(".")[-1]
             else:
-                # line_type and coordtype_reference NOT in the same package
                 type_name = imd_line_type.coord_type.ref
             meta_attributes = cls.assemble_meta_attributes(index, coord_type.tid)
         else:
@@ -1451,6 +1612,7 @@ class LineType(Base):
             types=[type_name],
             meta_attributes=meta_attributes,
             translations={},
+            type_identifier=type_identifier,
         )
         if kind not in ["Polyline", "DirectedPolyline", "Surface", "Area"]:
             logging.debug(f"LineType kind not recognized {kind}, {imd_line_type}")
@@ -1474,61 +1636,6 @@ class LineType(Base):
 
 
 @dataclass
-class Value(Base):
-    value: str
-    children: list["Value"] = field(default_factory=list)
-
-    @classmethod
-    def from_imd(cls, imd_enum_node: EnumNode, index: Index):
-        name = mandatory(imd_enum_node.name)
-        return cls(
-            identifier=mandatory(imd_enum_node.tid),
-            name=name,
-            value=name,
-            doc=cls.doc_string(imd_enum_node.documentation),
-            meta_attributes=[],
-            translations=index.model_translations.get(mandatory(imd_enum_node.tid), {}),
-        )
-
-    def get_enum_values(self, values: list, current_path: list, tree: bool = False):
-        if tree or len(self.children) == 0:
-            values.append(".".join(current_path + [self.value]))
-        for child in self.children:
-            child.get_enum_values(values, current_path + [self.value], tree=tree)
-        return values
-
-    def get_enum_value_translations(
-        self, translations: dict, current_path: list["Value"], tree: bool = False
-    ) -> dict[str, dict[str, str]]:
-        # same paths as get_enum_values, every segment is translated on its own, segments
-        # without translation keep their original value
-        path = current_path + [self]
-        if tree or len(self.children) == 0:
-            languages = sorted({language for value in path for language in value.translations})
-            translations[".".join(value.value for value in path)] = {
-                language: ".".join(
-                    value.translations.get(language, value.value) for value in path
-                )
-                for language in languages
-            }
-        for child in self.children:
-            child.get_enum_value_translations(translations, path, tree=tree)
-        return translations
-
-    def get_enum_value_docs(
-        self, docs: dict, current_path: list["Value"], tree: bool = False
-    ) -> dict[str, list[str]]:
-        # same paths as get_enum_values, every path carries the documentation of its last
-        # segment only, values without documentation are skipped
-        path = current_path + [self]
-        if (tree or len(self.children) == 0) and self.doc:
-            docs[".".join(value.value for value in path)] = self.doc
-        for child in self.children:
-            child.get_enum_value_docs(docs, path, tree=tree)
-        return docs
-
-
-@dataclass
 class Enumeration(Base):
     values: list[str] = field(default_factory=list)
     value_translations: dict[str, dict[str, str]] = field(default_factory=dict)
@@ -1538,20 +1645,6 @@ class Enumeration(Base):
     value_docs: dict[str, list[str]] = field(default_factory=dict)
     super_class: str | None = field(default=None)
     tree: bool = field(default=False)
-
-    @classmethod
-    def get_related_enum_nodes(cls, imd_enum_node: EnumNode, index: Index):
-        related_enum_nodes = []
-        for found_enum_node in index.types_bucket["EnumNode"]:
-            if (
-                found_enum_node.parent_node is not None
-                and found_enum_node.parent_node.ref == imd_enum_node.tid
-            ):
-                child_enum_nodes = cls.get_related_enum_nodes(found_enum_node, index)
-                enum_value = Value.from_imd(found_enum_node, index)
-                enum_value.children = child_enum_nodes
-                related_enum_nodes.append(enum_value)
-        return related_enum_nodes
 
     @staticmethod
     def enum_tree_value_type(enum_type_tid: str, index: Index) -> EnumTreeValueType | None:
@@ -1568,31 +1661,82 @@ class Enumeration(Base):
         Returns:
             The EnumTreeValueType, None if the enumeration is not used as a tree.
         """
-        matched = None
-        for imd_enum_tree_value_type in index.types_bucket.get("EnumTreeValueType", []):
-            if imd_enum_tree_value_type.et.ref != enum_type_tid:
-                continue
-            if imd_enum_tree_value_type.element_in_package or not (
-                matched and matched.element_in_package
-            ):
-                matched = imd_enum_tree_value_type
-        return matched
+        candidates = [
+            imd_enum_tree_value_type
+            for imd_enum_tree_value_type in index.types_bucket.get("EnumTreeValueType", [])
+            if imd_enum_tree_value_type.et.ref == enum_type_tid
+        ]
+        # a domain is an element of a package, the own type of an attribute is not
+        domains = [candidate for candidate in candidates if candidate.element_in_package]
+        return (domains or candidates or [None])[-1]
 
     @classmethod
-    def from_imd(cls, imd_enum_type: EnumType, index: Index):
-        top_enum_node = index.index[f"{imd_enum_type.tid}.TOP"]
-        enum_hirarchie = cls.get_related_enum_nodes(top_enum_node, index)
-        matched_imd_enum_tree_value_type = Enumeration.enum_tree_value_type(
-            mandatory(imd_enum_type.tid), index
-        )
-        tree = matched_imd_enum_tree_value_type is not None
+    def enum_values(
+        cls, imd_enum_type: EnumType, index: Index, tree: bool
+    ) -> tuple[list[str], dict[str, dict[str, str]], dict[str, list[str]]]:
+        """
+        The values of an enumeration with their translations and documentation, the values of
+        an extended one included (`Index.enum_node_paths`). In a tree (`ALL OF`) every node is
+        a value, otherwise the leaves only.
+
+        Args:
+            imd_enum_type: The enumeration.
+            index: The index of the IMD.
+            tree: If the nodes are values as well (`ALL OF`).
+
+        Returns:
+            The values, their translations and their documentation, key is the value.
+        """
+        paths = index.enum_node_paths(mandatory(imd_enum_type.tid))
+        continued = {path[:-1] for path in paths}
         values: list[str] = []
         value_translations: dict[str, dict[str, str]] = {}
         value_docs: dict[str, list[str]] = {}
-        for node in enum_hirarchie:
-            values = values + node.get_enum_values([], [], tree=tree)
-            node.get_enum_value_translations(value_translations, [], tree=tree)
-            node.get_enum_value_docs(value_docs, [], tree=tree)
+        for path in paths:
+            if not tree and path in continued:
+                continue
+            value = index.enum_value_of(path)
+            nodes = [index.index[node_tid] for node_tid in path]
+            # every segment is translated on its own, a segment without translation keeps
+            # its original name
+            segment_translations = [
+                index.model_translations.get(node.tid, {}) for node in nodes
+            ]
+            languages = sorted(
+                {language for item in segment_translations for language in item}
+            )
+            values.append(value)
+            value_translations[value] = {
+                language: ".".join(
+                    item.get(language, node.name)
+                    for node, item in zip(nodes, segment_translations, strict=True)
+                )
+                for language in languages
+            }
+            doc = cls.doc_string(nodes[-1].documentation)
+            if doc:
+                value_docs[value] = doc
+        return values, value_translations, value_docs
+
+    @classmethod
+    def from_imd(cls, imd_enum_type: EnumType, index: Index, as_tree: bool = True):
+        """
+        The enumeration of an EnumType. If an `ALL OF` refers to it, it becomes that tree
+        (every node a value) under the identifier of the `ALL OF`, unless `as_tree` is False.
+
+        Args:
+            imd_enum_type: The enumeration.
+            index: The index of the IMD.
+            as_tree: If an `ALL OF` referring to it makes it a tree.
+
+        Returns:
+            The enumeration.
+        """
+        matched_imd_enum_tree_value_type = (
+            cls.enum_tree_value_type(mandatory(imd_enum_type.tid), index) if as_tree else None
+        )
+        tree = matched_imd_enum_tree_value_type is not None
+        values, value_translations, value_docs = cls.enum_values(imd_enum_type, index, tree)
         # Shortening the relation between AttrOrParam.type and EnumTreeValueType.tid to the
         # actual EnumType.tid because an EnumTreeValueType is a EnumType of all nodes and leafs
         # in the enum tree, see 2.8.2 Aufzählungen in
@@ -1677,6 +1821,12 @@ class Module(Base):
                 and imd_enumeration.element_in_package.ref == tid
             ):
                 enumerations.append(Enumeration.from_imd(imd_enumeration, index))
+                if Enumeration.enum_tree_value_type(mandatory(imd_enumeration.tid), index):
+                    # the domain itself is a type of its own next to its ALL OF tree, an
+                    # attribute of the domain takes the leaves only
+                    enumerations.append(
+                        Enumeration.from_imd(imd_enumeration, index, as_tree=False)
+                    )
         coord_types = []
         for imd_coord_type in cls.get_element_of_type_from_list(
             ImdCoordType, imd_model_data.choice
@@ -1757,163 +1907,13 @@ class Module(Base):
         if basket_ref:
             basket = Basket.from_imd(index.index[basket_ref], index)
             related_class_imports = related_class_imports + basket.related_class_imports
-        association_oids = index.elements_in_package_class_association.get(tid)
-        if association_oids:
-            for association_oid in association_oids:
-                association_object = index.index[association_oid]
-                association_construct = index.association_bucket.get(association_oid)
-                own_class = False
-                attributes: list[Attribute] = []
-                # https://github.com/rudert-geoinformatik/ili2py/blob/master/tests/data/ilismeta16/ili2-refman_2006-04-13_d.pdf
-                # chapter 3.3.9 (page 87)
-                if association_construct:
-                    logging.debug(
-                        "Deciding if association is embedded or own class "
-                        f"{association_object}"
-                    )
-                    if len(association_construct) > 2:
-                        logging.debug("    Association has > 2 roles => own class")
-                        own_class = True
-                    elif all(
-                        index.index[role_oid].multiplicity.multiplicity.max is None
-                        or index.index[role_oid].multiplicity.multiplicity.max > 1
-                        for role_oid, *_ in association_construct
-                    ):
-                        logging.debug(
-                            "    Association roles multiplicities are > 1 => own class"
-                        )
-                        own_class = True
-                    elif all(
-                        hasattr(index.index[role_oid], "oid")
-                        and index.index[role_oid].oid is not None
-                        for role_oid, *_ in association_construct
-                    ):
-                        logging.debug("    Association has OID => own class")
-                        own_class = True
-                    # special check for own association class based on external references
-                    elif len(association_construct) == 2:
-                        logging.debug(
-                            "   Association has 2 Role definitions, checking how to embedd..."
-                        )
-                        same_topic2 = (
-                            index.index[association_construct[1][1]].element_in_package.ref
-                            == tid
-                        )
-                        same_topic1 = (
-                            index.index[association_construct[0][1]].element_in_package.ref
-                            == tid
-                        )
-                        if not same_topic1 and not same_topic2:
-                            logging.debug(
-                                "       Embedding Association: Both referenced classes are "
-                                "in a different "
-                                "topic, we need a own class for the association "
-                                f"{association_object}"
-                            )
-                            own_class = True
-                        else:
-                            if same_topic2:
-                                logging.debug(
-                                    "       Embedding Association: Referenced Class of "
-                                    "second role is in same topic, "
-                                    "assuming the association is embedded there and we dont "
-                                    "need an own class "
-                                    f"for {association_object}"
-                                )
-                                own_class = False
-                            elif same_topic1:
-                                logging.debug(
-                                    "       Embedding Association: Referenced Class of first "
-                                    "role is in same topic, "
-                                    "assuming the association is embedded there and we dont "
-                                    "need an own class "
-                                    f"for {association_object}"
-                                )
-                                own_class = False
-
-                    if len(index.class_subclassed_by.get(association_object.tid, [])) > 0:
-                        logging.debug(
-                            "    Associaction has Subclasses, we construct a class for "
-                            "validity reason "
-                            f"(Dataclasses) {association_object}"
-                        )
-                        own_class = True
-
-                    if own_class:
-                        association_attribute_names: list[str] = []
-                        for (
-                            role_oid,
-                            referenced_class_oid,
-                            _strongness,
-                            _min,
-                            _max,
-                        ) in association_construct:
-                            role_object: ImdRole = index.index[role_oid]
-                            role_name = mandatory(role_object.name)
-                            if role_name in association_attribute_names:
-                                logging.debug(
-                                    "We skip association attribute. Attribute with same name "
-                                    "was added "
-                                    "already (this is likely due to an OR role combination "
-                                    "in "
-                                    f"{association_object.tid}) => {role_object}"
-                                )
-                                attributes[
-                                    association_attribute_names.index(role_name)
-                                ].reference_targets.append(referenced_class_oid)
-                                continue
-                            association_attribute_names.append(role_name)
-                            package_name = Attribute.get_model_name_from_type(
-                                association_object, index
-                            )
-                            attributes.append(
-                                Attribute(
-                                    name=role_name,
-                                    identifier=role_oid,
-                                    doc=cls.doc_string(role_object.documentation),
-                                    meta_attributes=cls.assemble_meta_attributes(
-                                        index, role_oid
-                                    ),
-                                    types=["Ref"],
-                                    type_restrictions=Attribute.construct_type_restrictions(
-                                        role_object
-                                    ),
-                                    enumeration=None,
-                                    line_type=None,
-                                    reference_targets=[referenced_class_oid],
-                                    namespace_package=package_name,
-                                    translations=index.model_translations.get(role_oid, {}),
-                                )
-                            )
-                super_reference = None
-                type_reference_imports: list[RelatedImport] = []
-                if association_object.super:
-                    super_reference, type_reference_import = Class.decide_type_reference(
-                        association_object.super.ref, association_object.tid, index
-                    )
-                    if type_reference_import:
-                        type_reference_imports = [type_reference_import]
-                        related_class_imports.append(type_reference_import)
-                if super_reference or attributes:
-                    classes.append(
-                        Class(
-                            name=association_object.name,
-                            identifier=association_object.tid,
-                            doc=cls.doc_string(association_object.documentation),
-                            meta_attributes=cls.assemble_meta_attributes(
-                                index, association_object.tid
-                            ),
-                            super_class=super_reference,
-                            attributes=attributes,
-                            abstract=association_object.abstract,
-                            related_class_imports=type_reference_imports,
-                            enumerations=[],
-                            kind="Association",
-                            translations=index.model_translations.get(
-                                association_object.tid, {}
-                            ),
-                        )
-                    )
+        for association_oid in index.elements_in_package_class_association.get(tid, []):
+            association, association_imports = Class.from_imd_association(
+                index.index[association_oid], imd_model_data, index
+            )
+            related_class_imports += association_imports
+            if association is not None:
+                classes.append(association)
         return cls(
             identifier=tid,
             name=mandatory(imd_instance.name),

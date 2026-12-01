@@ -42,6 +42,7 @@ classifiers = [
     "Programming Language :: Python",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: System :: Software Distribution",
@@ -107,10 +108,12 @@ version_file = "src/ili2py/_version.py"
 minversion = "6.2"
 addopts = "--strict-markers"
 markers = [
-    "slow: Marks a slow test",
+    "slow: Marks a slow test (model sweeps, generated libraries), run with `make test-slow`",
     "integration: Integration Tests",
     "network_bound: Require internet connection",
     "e2e: End-to-end tests (IMD -> python classes -> XTF -> ilivalidator), require java and ilivalidator",
+    "rendered_read: Reading XTF with the rendered classes (writers/py/render.py)",
+    "rendered_write: Writing XTF with the rendered classes (writers/py/render.py)",
 ]
 testpaths = [
     "tests",
@@ -119,6 +122,7 @@ explicit-only = [
     "integration",
     "network_bound",
     "e2e",
+    "slow",
 ]
 "resource-path.directory-name-test-resources" = "data"
 
